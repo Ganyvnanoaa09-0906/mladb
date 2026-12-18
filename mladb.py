@@ -1432,6 +1432,97 @@ def cmd_batt(s, args):
     return 0
 
 
+_SHELL_CWD = ""          # shell 当前目录（"" = 卡根；否则如 "ML/ZH"）
+
+
+def _shell_resolve(path=""):
+    """shell 路径解析：返回不带前导 / 的规范路径（.. 已折叠）。"""
+    p = (path or "").strip().replace("\\", "/")
+    if p.startswith("/"):
+        cur = ""
+        p = p.lstrip("/")
+    else:
+        cur = _SHELL_CWD
+    stack = [x for x in (cur + "/" + p).split("/") if x]
+    out = []
+    for x in stack:
+        if x == ".":
+            continue
+        if x == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(x)
+    return "/".join(out)
+
+
+@with_session
+def cmd_ls(s, args):
+    """ls [路径] — 列目录（固件 fs 邮箱 op 6 listdir；需要带 listdir 的固件）"""
+    path = _shell_resolve(args[0] if args else "")
+    base, _ = _fs_mbox(s)
+    d = (path + "/") if path else ""
+    n = _fs_call(s, base, 6, path=d)
+    if n < 0:
+        print("ls: %s: 失败 result=%d" % (args[0] if args else ".", n))
+        return 1
+    rc, _, blob = s.ml(ML_GET_MEMORY, base + FS_OFF_DATA, n)
+    if rc != 0x2001:
+        print("ls: 读数据失败 rc=0x%04X" % rc)
+        return 1
+    rows = []
+    for ln in blob[:n].decode("utf-8", "replace").split("\n"):
+        if not ln:
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 3:
+            continue
+        try:
+            size = int(parts[1])
+        except ValueError:
+            size = None      # 固件 snprintf 不支持 %u 时 size 显示为 "u"
+        rows.append((parts[0], size, parts[2] == "1"))
+    if not rows:
+        print("(空)")
+        return 0
+    rows.sort(key=lambda t: (not t[2], t[0].lower()))
+    for name, size, isdir in rows:
+        ssize = "?" if size is None else str(size)
+        print("  %s %10s  %s%s" % ("d" if isdir else "-", ssize, name, "/" if isdir else ""))
+    return 0
+
+
+@with_session
+def cmd_cat(s, args):
+    """cat <路径> — 打印卡上文件内容（经 fs 邮箱读）"""
+    if not args:
+        print("用法: cat <路径>")
+        return 2
+    path = _shell_resolve(args[0])
+    base, _ = _fs_mbox(s)
+    size = _fs_call(s, base, 1, path=path)
+    if size <= 0:
+        print("cat: %s: 打不开 result=%d" % (args[0], size))
+        return 1
+    got = bytearray()
+    while len(got) < size:
+        want = min(FS_DATA_SIZE, size - len(got))
+        r = _fs_call(s, base, 3, length=want, skip=0)
+        if r <= 0:
+            print("\ncat: 读失败 result=%d" % r)
+            break
+        time.sleep(float(__import__('os').environ.get('MLADB_FSLEEP', '0.5')))
+        rc, _, blob = s.ml(ML_GET_MEMORY, base + FS_OFF_DATA, r)
+        if rc != 0x2001:
+            print("\ncat: data rc=0x%04X" % rc)
+            break
+        got += blob[:r]
+    sys.stdout.write(got.decode("utf-8", "replace"))
+    if not got.endswith(b"\n"):
+        print()
+    return 0
+
+
 COMMANDS = {
     "devices": (cmd_devices, False),
     "reset": (cmd_reset, False),
@@ -1467,6 +1558,8 @@ COMMANDS = {
     "tempdata": (cmd_tempdata, True),
     "probe": (cmd_probe, True),
     "fdebug": (cmd_fdebug, True),
+    "ls": (cmd_ls, True),
+    "cat": (cmd_cat, True),
 }
 
 
@@ -1485,10 +1578,23 @@ _EXTRA_HELP = {
 }
 
 
+def _shell_builtin(name, args):
+    """shell 内置命令（pwd / cd）；返回 True 表示已处理。"""
+    global _SHELL_CWD
+    if name == "pwd":
+        print("/" + _SHELL_CWD)
+        return True
+    if name == "cd":
+        _SHELL_CWD = _shell_resolve(args[0] if args else "/")
+        return True
+    return False
+
+
 def _shell_help():
     print("mladb shell —— 交互式命令（等价于 mladb <命令> ...）")
     print("内置: help / ?        显示这份帮助")
     print("      exit / quit / q  退出 shell")
+    print("      pwd / cd <目录>   当前目录 / 切换目录（卡上路径）")
     print("可用命令:")
     for name, (fn, _np) in COMMANDS.items():
         d = (getattr(fn, "__doc__", "") or "").strip().split("\n")[0].strip()
@@ -1514,6 +1620,8 @@ def _shell_exec_line(line):
         print("✘ 解析失败: %s" % e)
         return True
     name, rest = toks[0], toks[1:]
+    if name in ("pwd", "cd"):
+        return _shell_builtin(name, rest)
     if name == "shell":
         print("已经在 shell 里了")
         return True
@@ -1535,16 +1643,23 @@ def _shell_exec_line(line):
     return True
 
 
+def _shell_prompt():
+    return "shell@EOS70D:/%s $ " % (_SHELL_CWD + "/" if _SHELL_CWD else "")
+
+
 def run_shell(args=None):
-    """mladb shell：逐行读命令，等价于一条条 mladb <命令>；支持 shell -c \"...\"。"""
+    """mladb shell：逐行读命令，等价于一条条 mladb <命令>；支持 shell -c \"...\" / shell <命令>。"""
     args = args or []
-    if args and args[0] == "-c":
-        _shell_exec_line(" ".join(args[1:]))
+    if args:
+        if args[0] == "-c":
+            _shell_exec_line(" ".join(args[1:]))
+        else:
+            _shell_exec_line(" ".join(args))
         return 0
     print("mladb shell — 输入 help 看命令，exit 退出")
     while True:
         try:
-            line = input("mladb> ")
+            line = input(_shell_prompt())
         except EOFError:
             print()
             break

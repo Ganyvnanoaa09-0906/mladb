@@ -37,13 +37,19 @@ python3 mladb.py screenshot
 
 # 交互式 shell（类似 adb shell）：逐行敲命令，help / exit
 python3 mladb.py shell
+#   shell@EOS70D:/ $ ls
+#   shell@EOS70D:/ $ cd ML
+#   shell@EOS70D:/ML/ $ ls
+#   shell@EOS70D:/ML/ $ cat README
+#   shell@EOS70D:/ML/ $ exit
 # 或者只跑一条
 python3 mladb.py shell -c "batt"
+python3 mladb.py shell ls ML
 ```
 
 > 环境变量：`MLADB_VERBOSE=1` 打协议日志；`MLADB_CHUNK`（默认 512）写卡块大小。
 
-## 命令一览（34 个）
+## 命令一览（36 个命令 + shell 内置）
 
 ### 设备 / 会话
 
@@ -97,7 +103,9 @@ python3 mladb.py shell -c "batt"
 | `chdkpull` | CHDK 原生 DownloadFile |
 | `flog` / `probe` / `fdebug` | 事件日志 / data-out 分步探针 / 文件任务状态 |
 | `menus` | 读 ML 菜单树（原始 hex） |
-| `shell [-c "命令"]` | 交互式 REPL：逐行跑上面这些命令（help / exit / quit） |
+| `ls [路径]` | 列目录（固件 fs 邮箱 op 6 listdir，需带 listdir 的固件） |
+| `cat <文件>` | 打印卡上文件内容（fs 邮箱读） |
+| `shell [-c "命令"]` / `shell <命令>` | 交互式 REPL（adb 风格提示符 `shell@EOS70D:/ML/ $`），逐行跑上面这些命令 + 内置 `pwd` / `cd`（+ `ls` / `cat`）；`help` / `exit` |
 
 ## 协议笔记（血泪总结）
 
@@ -118,7 +126,7 @@ python3 mladb.py shell -c "batt"
 | `0x0013` | **FileClose** |
 | `0x0014` | 调试状态（任务启动/完成标志/结果/调用次数） |
 | `0x0015` | 事件日志（环形 128 条） |
-| `0x0020` | fs 邮箱地址（param0=地址, param1=大小）→ fspull 用 |
+| `0x0020` | fs 邮箱地址（param0=地址, param1=大小）→ fspull / ls / cat 用；邮箱 op：1=open_r 2=open_w 3=read 4=write 5=close 6=listdir |
 
 ### CHDK 兼容扩展：opcode `0x9999`
 

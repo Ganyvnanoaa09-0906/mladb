@@ -1487,7 +1487,7 @@ def cmd_ls(s, args):
         return 0
     rows.sort(key=lambda t: (not t[2], t[0].lower()))
     for name, size, isdir in rows:
-        ssize = "?" if size is None else str(size)
+        ssize = "-" if isdir else ("?" if size is None else str(size))   # dirent 的目录 size 无意义
         print("  %s %10s  %s%s" % ("d" if isdir else "-", ssize, name, "/" if isdir else ""))
     return 0
 

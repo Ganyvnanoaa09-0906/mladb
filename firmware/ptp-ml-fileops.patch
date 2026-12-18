@@ -1,0 +1,338 @@
+diff --git a/src/ptp-ml.c b/src/ptp-ml.c
+index 8edbebf..9881e14 100644
+--- a/src/ptp-ml.c
++++ b/src/ptp-ml.c
+@@ -10,6 +10,9 @@
+ #include "ptp-ml.h"
+ #include "tasks.h"
+ #include "menu.h"
++
++/* [zh] 老代码依赖但 menu.h 里没声明 */
++extern struct menu * menu_get_root(void);
+ #include "bmp.h"
+ #include "property.h"
+ #include "lens.h"
+@@ -73,6 +76,141 @@ char* menu_data_fill(char* dptr, struct menu_entry * m2) {
+ 	return dptr;
+ }
+ 
++/* [zh] 文件传输：PTP 线程只投递，FIO 由独立任务执行 */
++#define PTP_FIO_BUF 8192
++
++struct ptp_fio_req_t
++{
++	volatile int      op;
++	volatile uint32_t len;
++	volatile uint32_t skip;   /* 续传：先跳过这么多字节 */
++	volatile int32_t  result;
++	char              path[260];
++	char              buf[PTP_FIO_BUF];
++};
++
++static struct ptp_fio_req_t ptp_fio;
++static struct semaphore *   ptp_fio_req_sem  = 0;
++static FILE *               ptp_fio_fp       = 0;
++static volatile int         ptp_fio_done_flag = 0;
++
++static void mlptp_dbg_ev(uint16_t ev, int32_t a, int32_t b, int32_t c);
++
++static void ptp_fio_task(void *arg)
++{
++	while (1)
++	{
++		take_semaphore(ptp_fio_req_sem, 0);
++		switch (ptp_fio.op)
++		{
++			case 1:
++			{
++				uint32_t sz = 0;
++				if (FIO_GetFileSize(ptp_fio.path, &sz) == 0)
++				{
++					ptp_fio_fp = FIO_OpenFile(ptp_fio.path, O_RDONLY | O_SYNC);
++					ptp_fio.result = ptp_fio_fp ? (int32_t)sz : -1;
++				}
++				else
++				{
++					ptp_fio.result = -1;
++				}
++				break;
++			}
++			case 2:
++				ptp_fio_fp = FIO_CreateFile(ptp_fio.path);
++				ptp_fio.result = ptp_fio_fp ? 0 : -1;
++				break;
++			case 3:
++			{
++				uint32_t sk = ptp_fio.skip;
++				int32_t  r = 0;
++				while (sk > 0 && ptp_fio_fp)
++				{
++					uint32_t want = (sk > 4096) ? 4096 : sk;
++					r = FIO_ReadFile(ptp_fio_fp, ptp_fio.buf, want);
++					if (r <= 0) { ptp_fio.result = -2; break; }
++					sk -= (uint32_t)r;
++				}
++				ptp_fio.skip = 0;
++				if (sk == 0)
++					ptp_fio.result = ptp_fio_fp ? FIO_ReadFile(ptp_fio_fp, ptp_fio.buf, ptp_fio.len) : -1;
++				else
++					ptp_fio.result = -2;
++			}
++				mlptp_dbg_ev(4, (int32_t)ptp_fio.len, ptp_fio.result, (int32_t)(ptp_fio_fp != 0));
++				break;
++			case 4:
++				ptp_fio.result = ptp_fio_fp ? FIO_WriteFile(ptp_fio_fp, ptp_fio.buf, ptp_fio.len) : -1;
++				mlptp_dbg_ev(7, (int32_t)ptp_fio.len, ptp_fio.result, (int32_t)(ptp_fio_fp != 0));
++				break;
++			case 5:
++				if (ptp_fio_fp) { FIO_CloseFile(ptp_fio_fp); ptp_fio_fp = 0; }
++				ptp_fio.result = 0;
++				break;
++		}
++		ptp_fio_done_flag = 1;
++	}
++}
++
++static volatile int ptp_fio_task_started = 0;
++/* [zh] 事件探针：环形日志，主机可用 opcode 0x0015 读回 */
++#define DBG_LOG_SZ 128
++struct mlptp_dbg_ent
++{
++	uint32_t t;      /* 毫秒时间戳 */
++	uint16_t ev;
++	int32_t  a, b, c;
++};
++static struct mlptp_dbg_ent mlptp_dbg_log[DBG_LOG_SZ];
++static volatile uint32_t mlptp_dbg_log_n = 0;
++
++static void mlptp_dbg_ev(uint16_t ev, int32_t a, int32_t b, int32_t c)
++{
++	uint32_t i = mlptp_dbg_log_n++;
++	struct mlptp_dbg_ent *e = &mlptp_dbg_log[i % DBG_LOG_SZ];
++	e->t = (uint32_t)get_ms_clock();
++	e->ev = ev;
++	e->a = a;
++	e->b = b;
++	e->c = c;
++}
++
++/* [zh] 诊断计数 */
++static volatile uint32_t dbg_open_calls = 0;
++static volatile uint32_t dbg_open_dsize = 0;
++static volatile int32_t  dbg_open_result = 0;
++
++static void ptp_fio_init(void)
++{
++	if (ptp_fio_req_sem) return;
++	ptp_fio_req_sem = create_named_semaphore("ml_fio_req", SEM_CREATE_LOCKED);
++	if (task_create("ml_ptp_fio", 0x10, 0x2000, ptp_fio_task, 0) != 0)   /* 返回 uint32_t 任务ID，0=失败 */
++		ptp_fio_task_started = 1;
++}
++
++INIT_FUNC("ptp_fio_init", ptp_fio_init);
++
++static int ptp_fio_call(int op)
++{
++	int i;
++	if (!ptp_fio_req_sem || !ptp_fio_task_started) return -3;
++	ptp_fio_done_flag = 0;
++	ptp_fio.op = op;
++	give_semaphore(ptp_fio_req_sem);
++	for (i = 0; i < 30; i++)       /* 最多 ~300ms：超过 Canon 事务超时会被掐断 */
++	{
++		if (ptp_fio_done_flag) break;
++		msleep(10);
++	}
++	if (!ptp_fio_done_flag)
++	{
++		mlptp_dbg_ev(8, op, i, 0);   /* 等待超时：op + 轮数 */
++		return -2;
++	}
++	return ptp_fio.result;
++}
++
+ PTP_HANDLER( PTP_ML_CODE, 0 )
+ {
+ 	struct ptp_msg msg = {
+@@ -143,7 +281,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 					size += 8 + strlen(m->name);
+ 				}
+ 				m = menu_get_root();
+-				data = SmallAlloc(size);
++				data = malloc(size);
+ 				if (!data) {
+ 					msg.id = PTP_RC_GeneralError;
+ 					break;
+@@ -162,7 +300,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 				if ( !send_ptp_data(context, data, size ) ) {
+ 					msg.id = PTP_RC_GeneralError;
+ 				}
+-				SmallFree(data);
++				free(data);
+ 			}
+ 			break;
+ 		case PTP_ML_GetMenuStructs:
+@@ -183,7 +321,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 					size += menu_data_size(m2);
+ 				}
+ 				m2 = m;
+-				data = SmallAlloc(size);
++				data = malloc(size);
+ 				if (!data) {
+ 					msg.id = PTP_RC_GeneralError;
+ 					break;
+@@ -196,7 +334,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 				if ( !send_ptp_data(context, data, size ) ) {
+ 					msg.id = PTP_RC_GeneralError;
+ 				}
+-				SmallFree(data);
++				free(data);
+ 			}
+ 			break;
+ 		case PTP_ML_GetMenuStruct:
+@@ -212,7 +350,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 					break;
+ 				}
+ 				size = menu_data_size(m);
+-				data = SmallAlloc(size);
++				data = malloc(size);
+ 				if (!data) {
+ 					msg.id = PTP_RC_GeneralError;
+ 					break;
+@@ -222,7 +360,7 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 				if ( !send_ptp_data(context, data, size ) ) {
+ 					msg.id = PTP_RC_GeneralError;
+ 				}
+-				SmallFree(data);
++				free(data);
+ 			}
+ 			break;
+ 
+@@ -261,6 +399,100 @@ PTP_HANDLER( PTP_ML_CODE, 0 )
+ 			}
+ 			break;
+ 
++		case PTP_ML_FileOpen:
++			{
++				static char pathbuf[260];
++				int32_t dsize = context->get_data_size(context->handle);
++				dbg_open_calls++;
++				dbg_open_dsize = (uint32_t)dsize;
++				mlptp_dbg_ev(1, dsize, param2, 0);
++				if (dsize <= 0 || dsize >= (int32_t)sizeof(pathbuf))
++				{
++					dbg_open_result = -100;
++					msg.id = PTP_RC_GeneralError;
++					break;
++				}
++				if (!recv_ptp_data(context, pathbuf, dsize)) { msg.id = PTP_RC_GeneralError; break; }
++				pathbuf[dsize] = 0;
++				memcpy(ptp_fio.path, pathbuf, dsize + 1);
++
++				int32_t r = ptp_fio_call(param2 == 1 ? 2 : 1);
++				dbg_open_result = r;
++				mlptp_dbg_ev(2, param2, r, 0);
++				if (r < 0) { msg.id = PTP_RC_GeneralError; break; }
++				msg.param_count = 1;
++				msg.param[0] = (uint32_t)r;
++			}
++			break;
++
++		case PTP_ML_FileRead:
++			{
++				if (param2 < 1) { msg.id = PTP_RC_GeneralError; break; }
++				if (param2 > PTP_FIO_BUF) param2 = PTP_FIO_BUF;
++				ptp_fio.len = param2;
++				ptp_fio.skip = param3;
++				mlptp_dbg_ev(3, (int32_t)param2, (int32_t)param3, 0);
++				int32_t r = ptp_fio_call(3);
++				if (r <= 0) { msg.id = PTP_RC_GeneralError; break; }
++				int32_t snd = send_ptp_data(context, ptp_fio.buf, r) ? 1 : 0;
++				mlptp_dbg_ev(5, r, snd, 0);
++				if (!snd) { msg.id = PTP_RC_GeneralError; break; }
++				msg.param_count = 1;
++				msg.param[0] = (uint32_t)r;
++			}
++			break;
++
++		case PTP_ML_FileWrite:
++			{
++				if (param2 < 1 || (int32_t)param2 > PTP_FIO_BUF) { msg.id = PTP_RC_GeneralError; break; }
++				int32_t rcv = recv_ptp_data(context, ptp_fio.buf, param2) ? 1 : 0;
++				mlptp_dbg_ev(6, (int32_t)param2, rcv, 0);
++				if (!rcv) { msg.id = PTP_RC_GeneralError; break; }
++				ptp_fio.len = param2;
++				int32_t r = ptp_fio_call(4);
++				if (r < 0) { msg.id = PTP_RC_GeneralError; break; }
++				msg.param_count = 1;
++				msg.param[0] = (uint32_t)r;
++			}
++			break;
++
++		case 0x0015:   /* [zh] 读事件日志 */
++			{
++				uint32_t n = mlptp_dbg_log_n;
++				uint32_t cnt = (n < DBG_LOG_SZ) ? n : DBG_LOG_SZ;
++				uint32_t start = (n < DBG_LOG_SZ) ? 0 : (n % DBG_LOG_SZ);
++				static char lbuf[DBG_LOG_SZ * sizeof(struct mlptp_dbg_ent) + 8];
++				uint32_t off = 0;
++				memcpy(lbuf, &cnt, 4);
++				memcpy(lbuf + 4, &start, 4);
++				off = 8;
++				for (uint32_t k = 0; k < cnt; k++)
++				{
++					struct mlptp_dbg_ent *e = &mlptp_dbg_log[(start + k) % DBG_LOG_SZ];
++					memcpy(lbuf + off, e, sizeof(struct mlptp_dbg_ent));
++					off += sizeof(struct mlptp_dbg_ent);
++				}
++				msg.param_count = 1;
++				msg.param[0] = cnt;
++				if (!send_ptp_data(context, lbuf, off)) msg.id = PTP_RC_GeneralError;
++			}
++			break;
++
++		case 0x0014:   /* [zh] 调试：文件传输状态 */
++			msg.param_count = 5;
++			msg.param[0] = (uint32_t)ptp_fio_task_started;
++			msg.param[1] = (uint32_t)ptp_fio_done_flag;
++			msg.param[2] = (uint32_t)ptp_fio.result;
++			msg.param[3] = dbg_open_calls;
++			msg.param[4] = dbg_open_result;
++			break;
++
++		case PTP_ML_FileClose:
++			mlptp_dbg_ev(9, 0, 0, 0);
++			ptp_fio_call(5);
++			msg.param_count = 0;
++			break;
++
+ 		default:
+ 			msg.id = PTP_RC_ParameterNotSupported;
+ 			break;
+diff --git a/src/ptp-ml.h b/src/ptp-ml.h
+index 5455a32..edec56a 100644
+--- a/src/ptp-ml.h
++++ b/src/ptp-ml.h
+@@ -5,7 +5,7 @@
+ // only included by ptp.c (which already checks this before including ptp.h)
+ 
+ #define PTP_ML_VERSION_MAJOR 0  // increase only with backwards incompatible changes (and reset minor)
+-#define PTP_ML_VERSION_MINOR 1  // increase with extensions of functionality
++#define PTP_ML_VERSION_MINOR 2  // increase with extensions of functionality
+ 
+ #define PTP_ML_CODE 0xA1E8      // ALEX in hexa
+ 
+@@ -23,7 +23,12 @@ enum {
+ 										//   P1: submenu id
+ 	PTP_ML_GetMenuStruct  = 0x0006,     // 1 param; out data - menu structure; no result
+ 										//   P1: submenu id
+-	PTP_ML_SetMenu        = 0x0007,     // 3 param; no data; P1: new value
++	PTP_ML_SetMenu        = 0x0007,
++	/* [zh] 文件传输（mladb push/pull 用） */
++	PTP_ML_FileOpen       = 0x0010,     // 2 param: P1=flags(0=读,1=写); in data = 路径; 返回 param0=文件大小
++	PTP_ML_FileRead       = 0x0011,     // 1 param: P1=字节数; out data = 内容
++	PTP_ML_FileWrite      = 0x0012,     // 1 param: P1=字节数; in data = 内容
++	PTP_ML_FileClose      = 0x0013,     // 3 param; no data; P1: new value
+ 										//   P1: submenu id; P2: change type; P3: new value
+ 										//   change type: 0: select, 1: selrev, 2: Q, 3: use P3; any other: get data only
+ } ptp_ml_command;

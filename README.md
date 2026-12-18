@@ -34,6 +34,11 @@ python3 mladb.py ps
 python3 mladb.py bugreport
 python3 mladb.py key menu
 python3 mladb.py screenshot
+
+# 交互式 shell（类似 adb shell）：逐行敲命令，help / exit
+python3 mladb.py shell
+# 或者只跑一条
+python3 mladb.py shell -c "batt"
 ```
 
 > 环境变量：`MLADB_VERBOSE=1` 打协议日志；`MLADB_CHUNK`（默认 512）写卡块大小。
@@ -92,6 +97,7 @@ python3 mladb.py screenshot
 | `chdkpull` | CHDK 原生 DownloadFile |
 | `flog` / `probe` / `fdebug` | 事件日志 / data-out 分步探针 / 文件任务状态 |
 | `menus` | 读 ML 菜单树（原始 hex） |
+| `shell [-c "命令"]` | 交互式 REPL：逐行跑上面这些命令（help / exit / quit） |
 
 ## 协议笔记（血泪总结）
 

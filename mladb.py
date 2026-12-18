@@ -9,11 +9,12 @@
     mladb mem read  <addr> <len>    读相机内存（hex 输出）
     mladb mem write <addr> <hex>    写相机内存
     mladb call <addr> [args...]     调用相机函数（最多 10 个参数）
-    mladb pull <卡上路径> <本地>    从卡上拉文件
-    mladb push <本地> <卡上路径>    推文件到卡
-    mladb menus                     读菜单树（原始 hex）
+      mladb pull <卡上路径> <本地>    从卡上拉文件
+      mladb push <本地> <卡上路径>    推文件到卡
+      mladb menus                     读菜单树（原始 hex）
+      mladb shell                     交互式 shell（逐行跑命令；help / exit）
 
-依赖：pyusb（apt install python3-usb）；相机需通过 usbipd 挂进 WSL。
+  依赖：pyusb（apt install python3-usb）；相机需通过 usbipd 挂进 WSL。
 协议参考：Magic Lantern src/ptp-ml.c（opcode 0xA1E8）、src/ptp-chdk.c（opcode 0x9999）
 """
 
@@ -330,6 +331,8 @@ def cmd_devices(args, pid=None):
 
 
 def with_session(fn):
+    import functools
+    @functools.wraps(fn)
     def wrapper(args, pid):
         s = PtpSession(pid=pid)
         try:
@@ -1467,10 +1470,98 @@ COMMANDS = {
 }
 
 
+_EXTRA_HELP = {
+    "devices": "列出 USB 上的 Canon 设备",
+    "usbver": "ML PTP 扩展版本（握手）",
+    "version": "固件版本 / commit / 构建时间 / 构建者",
+    "mem": "mem read <addr> <len> | mem write <addr> <hex>",
+    "call": "call <addr> [args...] — 调相机函数（CHDK CallFunction）",
+    "push": "push <本地> <卡上路径> — 写卡（未完成，小心 Err70）",
+    "fopen": "fopen [卡上路径] — 打开文件（0x0010）",
+    "fread": "fread [n] — 读文件（0x0011）",
+    "fclose": "fclose — 关文件（0x0013）",
+    "fsinfo": "显示 fs 邮箱地址/大小（0x0020）",
+    "menus": "读 ML 菜单树（原始 hex）",
+}
+
+
+def _shell_help():
+    print("mladb shell —— 交互式命令（等价于 mladb <命令> ...）")
+    print("内置: help / ?        显示这份帮助")
+    print("      exit / quit / q  退出 shell")
+    print("可用命令:")
+    for name, (fn, _np) in COMMANDS.items():
+        d = (getattr(fn, "__doc__", "") or "").strip().split("\n")[0].strip()
+        if not d:
+            d = _EXTRA_HELP.get(name, "")
+        print("  %-11s %s" % (name, d[:78]))
+
+
+def _shell_exec_line(line):
+    """跑一行 shell 命令；返回 False 表示要退出。"""
+    import shlex
+    line = (line or "").strip()
+    if not line:
+        return True
+    if line in ("exit", "quit", "q"):
+        return False
+    if line in ("help", "?", "h"):
+        _shell_help()
+        return True
+    try:
+        toks = shlex.split(line)
+    except ValueError as e:
+        print("✘ 解析失败: %s" % e)
+        return True
+    name, rest = toks[0], toks[1:]
+    if name == "shell":
+        print("已经在 shell 里了")
+        return True
+    ent = COMMANDS.get(name)
+    if ent is None:
+        print("未知命令: %s（help 查看）" % name)
+        return True
+    fn, _np = ent
+    try:
+        fn(rest, None)
+    except PtpError as e:
+        print("✘ %s" % e)
+    except usb.core.USBError as e:
+        print("✘ USB 错误: %s" % e)
+    except KeyboardInterrupt:
+        print("^C")
+    except Exception as e:
+        print("✘ %s: %s" % (type(e).__name__, e))
+    return True
+
+
+def run_shell(args=None):
+    """mladb shell：逐行读命令，等价于一条条 mladb <命令>；支持 shell -c \"...\"。"""
+    args = args or []
+    if args and args[0] == "-c":
+        _shell_exec_line(" ".join(args[1:]))
+        return 0
+    print("mladb shell — 输入 help 看命令，exit 退出")
+    while True:
+        try:
+            line = input("mladb> ")
+        except EOFError:
+            print()
+            break
+        except KeyboardInterrupt:
+            print()
+            break
+        if not _shell_exec_line(line):
+            break
+    return 0
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
+    if argv[1] == "shell":
+        return run_shell(argv[2:])
     name = argv[1]
     fn, needs_pid = COMMANDS.get(name, (None, None))
     if fn is None:

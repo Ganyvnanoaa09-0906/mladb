@@ -1380,7 +1380,7 @@ def cmd_uptime(s, args):
     return 0
 
 
-PROP_REQUEST_CHANGE = 0x00470A94   # prop_request_change (sym)
+PROP_REQUEST_CHANGE = 0x00470DF4   # prop_request_change — 随固件构建变化！必须对照同版 ML/modules/70D_112.sym（12-15 build was 0x470A94）
 PROP_REBOOT = 0x80010003           # PROP_REBOOT
 
 

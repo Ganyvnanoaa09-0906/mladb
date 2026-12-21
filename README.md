@@ -179,3 +179,7 @@ mladb.py                         主工具（单文件，依赖 pyusb；
 firmware/ptp-ml-fileops.patch    固件补丁
 docs/usbmon-notes.md             USB 抓包分析记录
 ```
+
+## License
+
+[0BSD](LICENSE) — BSD Zero Clause License. See [LICENSE](LICENSE).
